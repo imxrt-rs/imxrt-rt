@@ -21,6 +21,9 @@ feature flags available in newer versions of cortex-m-rt.
 Add an API to bound the range of OCRAM. Use this to reserve OCRAM for your boot
 ROM, or to partition OCRAM in a dual core part.
 
+Add basic support for linking programs for a secondary core. See
+`RuntimeBuilder` documentation for more information and limitations.
+
 All sections now have a 8 byte alignment minimum.
 
 For probe-rs (0.32) compatibility, all ELFs contain probe-rs metadata supporting

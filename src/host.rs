@@ -59,6 +59,32 @@ pub enum FlexSpi {
     FlexSpi2,
 }
 
+/// The MCU core.
+///
+/// When supplied, the program's memory map varies. It
+/// may also change the inclusion of boot headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum Core {
+    /// The part's primary core.
+    ///
+    /// The primary core is the one that usually executes
+    /// out of power-on reset. Note that this "primary"
+    /// core assumes that you haven't changed the boot
+    /// fuses to vary the boot core.
+    ///
+    /// This is the only option on 10xx parts. For 11xx
+    /// parts, this is the Cortex-M7. For 1180 parts,
+    /// this is the Cortex-M33.
+    #[default]
+    Primary,
+    /// The secondary core, if available.
+    ///
+    /// For 11xx parts, this is the Cortex-M4. For 1180
+    /// parts, this is the Cortex-M7.
+    Secondary,
+}
+
 impl FlexSpi {
     fn family_default(family: Family) -> Self {
         match family {
@@ -336,7 +362,7 @@ fn into_subrange<T: SimpleRangeBounds<usize> + ?Sized>(
 /// stack sizes, heap sizes, and additional configurations.
 ///
 /// ```
-/// use imxrt_rt::{Family, RuntimeBuilder, Memory, Mecc64, FlexRamEcc};
+/// use imxrt_rt::{Core, Family, RuntimeBuilder, Memory, Mecc64, FlexRamEcc};
 ///
 /// const FLASH_SIZE: usize = 16 * 1024;
 /// let family = Family::Imxrt1060;
@@ -357,6 +383,7 @@ fn into_subrange<T: SimpleRangeBounds<usize> + ?Sized>(
 /// b.linker_script_name("imxrt-link.x");
 /// b.device_script_name("device.x");
 /// b.flexram_ecc(FlexRamEcc::Disable);
+/// b.core(Core::Primary);
 /// b.mecc64(Mecc64::Disable);
 /// b.ocram_bound(..);
 ///
@@ -462,6 +489,34 @@ fn into_subrange<T: SimpleRangeBounds<usize> + ?Sized>(
 /// in between those two allocations, then the runtime allocates the OCRAM region into the
 /// *dedicated* OCRAM banks. To minimize the impact of this partition, minimize your FlexRAM
 /// OCRAM banks.
+///
+/// # Secondary core
+///
+/// Change [`RuntimeBuilder::core`] to link the program for a secondary core,
+/// if supported by your family. You're expected to use the primary core to
+/// boot the secondary core. You should skip the boot headers when linking the
+/// program, using [`RuntimeBuilder::in_flash`]. Generally, the design assumes
+/// that the usual primary core boots first out of power-on reset.
+///
+/// The runtime guarantees that the vector table is the first object linked
+/// into secondary core's image. Similar to the primary core, the secondary
+/// core's reset handler is XiP, and it can relocate itself from flash into its
+/// accessible RAM regions.
+///
+/// ITCM and DTCM are distinct from the primary core. However, flash and
+/// OCRAM are shared. You're responsible for partitioning these regions. Use
+/// [`ocram_bound`](Self::ocram_bound) to restrict each core's OCRAM.
+///
+/// You must maintain the following settings across your runtime builders:
+///
+/// - The [`Family`].
+/// - The FlexRAM layout.
+/// - The ECC RAM settings.
+///
+/// The secondary core does not configure FlexRAM or any flexible RAM regions.
+/// However, you must maintain the same settings used for your primary core.
+/// If the settings mismatch, the secondary core may believe it has access to
+/// FlexRAM-allocated regions that are not unavailable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBuilder {
     family: Family,
@@ -482,6 +537,7 @@ pub struct RuntimeBuilder {
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
     ocram_bounds: MemoryBounds,
+    core: Core,
 }
 
 const DEFAULT_LINKER_SCRIPT_NAME: &str = "imxrt-link.x";
@@ -508,6 +564,7 @@ impl RuntimeBuilder {
             flexram_ecc: FlexRamEcc::Disable,
             mecc64: Mecc64::Disable,
             ocram_bounds: MemoryBounds(Rc::new(..)),
+            core: Core::default(),
         }
     }
 
@@ -758,6 +815,12 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Change the target core for the program.
+    pub fn core(&mut self, core: Core) -> &mut Self {
+        self.core = core;
+        self
+    }
+
     /// Commit the runtime configuration.
     ///
     /// `build()` ensures that the generated linker script is available to the
@@ -860,7 +923,9 @@ impl RuntimeBuilder {
         writeln!(writer, "__stack_size = {:#010X};", self.stack_size.read()?)?;
         writeln!(writer, "__heap_size = {:#010X};", self.heap_size.read()?)?;
 
-        let itcm = self.family.itcm_region(self.flexram_layout.itcm_banks());
+        let itcm = self
+            .family
+            .itcm_region(self.flexram_layout.itcm_banks(), self.core);
         writeln!(writer, "__sitcm_reserve = 0;")?;
         let eitcm_reserve = if itcm.start() == 32 { 32 } else { 0 };
         writeln!(writer, "__eitcm_reserve = {eitcm_reserve};")?;
@@ -886,6 +951,7 @@ impl RuntimeBuilder {
         // The target runtime looks at this value to predicate some pre-init instructions.
         // Could be helpful for binary identification, but it's an undocumented feature.
         writeln!(writer, "__imxrt_rt_v0.2 = {:#010X};", self.family.id(),)?;
+        writeln!(writer, "__imxrt_rt_core = {:#010X};", self.core as u32)?;
 
         let link_x = include_bytes!("host/imxrt-link.x");
         writer.write_all(link_x)?;
@@ -974,6 +1040,15 @@ impl RuntimeBuilder {
             return Err(format!("{:?} doesn't support MECC64", self.family));
         }
 
+        match self.core {
+            Core::Primary => { /* Nothing to do */ }
+            Core::Secondary => {
+                if !self.family.has_secondary_core() {
+                    return Err(format!("{:?} doesn't have a secondary core", self.family));
+                }
+            }
+        }
+
         Ok(())
     }
 }
@@ -989,11 +1064,11 @@ impl RuntimeBuilder {
         let ocram_count = self.flexram_layout.ocram_banks();
 
         if itcm_count > 0 {
-            let itcm = self.family.itcm_region(itcm_count);
+            let itcm = self.family.itcm_region(itcm_count, self.core);
             writeln!(output, "ITCM {itcm}")?;
         }
         if dtcm_count > 0 {
-            let dtcm = self.family.dtcm_region(dtcm_count);
+            let dtcm = self.family.dtcm_region(dtcm_count, self.core);
             writeln!(output, "DTCM {dtcm}")?;
         }
 
@@ -1181,6 +1256,18 @@ impl Family {
             Family::Imxrt1160 => b"mimxrt1160",
             Family::Imxrt1170 => b"mimxrt1170",
             Family::Imxrt1180 => b"mimxrt1180",
+        }
+    }
+    const fn has_secondary_core(self) -> bool {
+        match self {
+            Family::Imxrt1010
+            | Family::Imxrt1015
+            | Family::Imxrt1020
+            | Family::Imxrt1040
+            | Family::Imxrt1050
+            | Family::Imxrt1060
+            | Family::Imxrt1064 => false,
+            Family::Imxrt1160 | Family::Imxrt1170 | Family::Imxrt1180 => true,
         }
     }
     /// How many FlexRAM banks are available?
@@ -1501,15 +1588,28 @@ impl Family {
     /// Computes the size of a TCM region, in bytes.
     ///
     /// `banks` is how many (FlexRAM, configurable) banks are allocated.
-    const fn tcm_size(self, banks: usize) -> usize {
-        self.flexram_bank_size() * banks
+    const fn tcm_size(self, banks: usize, core: Core) -> usize {
+        match core {
+            Core::Primary => self.flexram_bank_size() * banks,
+            Core::Secondary => match self {
+                Family::Imxrt1160 | Family::Imxrt1170 => 128 * 1024,
+                Family::Imxrt1180 => 256 * 1024,
+                Family::Imxrt1010
+                | Family::Imxrt1015
+                | Family::Imxrt1020
+                | Family::Imxrt1040
+                | Family::Imxrt1050
+                | Family::Imxrt1060
+                | Family::Imxrt1064 => unreachable!(),
+            },
+        }
     }
 
     /// Returns the DTCM memory region.
-    const fn dtcm_region(self, dtcm_banks: usize) -> MemoryRegion {
+    const fn dtcm_region(self, dtcm_banks: usize, core: Core) -> MemoryRegion {
         let start = 0x2000_0000;
         MemoryRegion {
-            address: start..start + self.tcm_size(dtcm_banks),
+            address: start..start + self.tcm_size(dtcm_banks, core),
             read: true,
             write: true,
             exec: true,
@@ -1517,8 +1617,8 @@ impl Family {
     }
 
     /// Returns the ITCM memory region.
-    fn itcm_region(self, itcm_banks: usize) -> MemoryRegion {
-        let itcm_size = self.tcm_size(itcm_banks);
+    fn itcm_region(self, itcm_banks: usize, core: Core) -> MemoryRegion {
+        let itcm_size = self.tcm_size(itcm_banks, core);
         let itcm_start = match self {
             Family::Imxrt1010
             | Family::Imxrt1015
@@ -1528,8 +1628,14 @@ impl Family {
             | Family::Imxrt1060
             | Family::Imxrt1064
             | Family::Imxrt1160
-            | Family::Imxrt1170 => 0x0000_0000,
-            Family::Imxrt1180 => 0x10000000 - itcm_size,
+            | Family::Imxrt1170 => match core {
+                Core::Primary => 0x0000_0000,
+                Core::Secondary => 0x1FFE_0000,
+            },
+            Family::Imxrt1180 => match core {
+                Core::Primary => 0x10000000 - itcm_size,
+                Core::Secondary => 0x0000_0000,
+            },
         };
 
         let mut address = itcm_start..itcm_start + itcm_size;
@@ -1811,7 +1917,7 @@ impl std::fmt::Display for MemoryRegion {
 
 #[cfg(test)]
 mod tests {
-    use crate::{FlexRamEcc, Mecc64, Memory, host::into_subrange};
+    use crate::{Core, FlexRamEcc, Mecc64, Memory, host::into_subrange};
 
     use super::{Family, FlexRamBanks, RuntimeBuilder};
     use std::{error, io};
@@ -1988,7 +2094,7 @@ mod tests {
     fn dtcm_region() {
         for family in MOST_FAMILIES {
             for dtcm_banks in 0..=family.flexram_bank_count() {
-                let dtcm = family.dtcm_region(dtcm_banks);
+                let dtcm = family.dtcm_region(dtcm_banks, Core::Primary);
                 assert_eq!(dtcm.start(), 0x2000_0000);
                 assert_eq!(dtcm.len(), 32 * 1024 * dtcm_banks);
             }
@@ -1996,7 +2102,7 @@ mod tests {
 
         let family = Family::Imxrt1180;
         for dtcm_banks in 0..=family.flexram_bank_count() {
-            let dtcm = family.dtcm_region(dtcm_banks);
+            let dtcm = family.dtcm_region(dtcm_banks, Core::Primary);
             assert_eq!(dtcm.start(), 0x2000_0000);
             assert_eq!(dtcm.len(), 128 * 1024 * dtcm_banks);
         }
@@ -2009,7 +2115,7 @@ mod tests {
         // at address 0.
         for family in MOST_FAMILIES {
             for itcm_banks in 0..=family.flexram_bank_count() {
-                let itcm = family.itcm_region(itcm_banks);
+                let itcm = family.itcm_region(itcm_banks, Core::Primary);
                 assert_eq!(itcm.start(), 32);
                 assert_eq!(itcm.len(), (32 * 1024 * itcm_banks).saturating_sub(32));
             }
@@ -2019,7 +2125,7 @@ mod tests {
         // are properly configured.
         let family = Family::Imxrt1180;
         for itcm_banks in 0..=family.flexram_bank_count() {
-            let itcm = family.itcm_region(itcm_banks);
+            let itcm = family.itcm_region(itcm_banks, Core::Primary);
             assert_ne!(itcm.start(), 0);
             assert_eq!(itcm.len(), 128 * 1024 * itcm_banks);
         }

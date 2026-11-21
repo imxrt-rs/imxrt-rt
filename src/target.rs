@@ -92,6 +92,12 @@ global_asm! {r#"
 .endm
 
 __pre_init:
+    # Are we the secondary core? If so, only
+    # perform the section copies.
+    ldr r0, =__imxrt_rt_core
+    cmp r0, #0
+    bne 1001f
+
     ldr r0, =__imxrt_rt_v0.2        @ Need to know which chip family we're initializing.
     ldr r1, =0x1180
     cmp r0, r1                      @ Is this an 1180?
@@ -149,6 +155,8 @@ __pre_init:
     # If any ECC is active, try to zero the RAM-resident sections with 64-bit writes.
     # We may skip sections if the contents should have already been loaded (by the
     # debugger, perhaps).
+    1001:
+    ldr r2, =__ecc_ram_config
     cmp r2, #0
     beq 1000f
 
