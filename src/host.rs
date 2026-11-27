@@ -283,7 +283,7 @@ impl FlexRamEcc {
 ///
 /// let mut b = RuntimeBuilder::from_flexspi(family, FLASH_SIZE);
 /// // FlexRAM layout represent default fuse values.
-/// b.flexram_layout(&family.default_flexram_layout());
+/// b.flexram_layout(family.default_flexram_layout());
 /// b.text(Memory::Itcm);    // Copied from flash.
 /// b.rodata(Memory::Ocram); // Copied from flash.
 /// b.data(Memory::Ocram);   // Copied from flash.
@@ -404,7 +404,7 @@ impl FlexRamEcc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeBuilder {
     family: Family,
-    flexram_layout: Vec<FlexRamKind>,
+    flexram_layout: FlexRamLayout,
     text: Memory,
     rodata: Memory,
     data: Memory,
@@ -526,7 +526,7 @@ impl RuntimeBuilder {
     /// See the `FlexRamBanks` documentation for requirements on the
     /// bank allocations.
     pub fn flexram_banks(&mut self, flexram_banks: FlexRamBanks) -> &mut Self {
-        self.flexram_layout(&flexram_banks.to_flexram_layout())
+        self.flexram_layout(flexram_banks.to_flexram_layout())
     }
 
     /// Set the FlexRAM bank layout.
@@ -534,8 +534,8 @@ impl RuntimeBuilder {
     /// Use this to customize the sizes of DTCM, ITCM, and OCRAM.
     /// This also gives control of the bank assignment in the FlexRAM
     /// controller.
-    pub fn flexram_layout(&mut self, flexram_layout: &[FlexRamKind]) -> &mut Self {
-        self.flexram_layout = Vec::from(flexram_layout);
+    pub fn flexram_layout(&mut self, flexram_layout: FlexRamLayout) -> &mut Self {
+        self.flexram_layout = flexram_layout;
         self
     }
 
@@ -864,7 +864,7 @@ impl RuntimeBuilder {
                 self.flexram_layout.len(),
             ));
         }
-        let ocram_count = layout_count_of(FlexRamKind::Ocram, &self.flexram_layout);
+        let ocram_count = self.flexram_layout.ocram_banks();
         if ocram_count < self.family.bootrom_ocram_banks() {
             return Err(format!(
                 "Chip {:?} requires at least {} OCRAM banks for the bootloader ROM",
@@ -922,13 +922,13 @@ impl RuntimeBuilder {
 fn write_flexram_memories(
     output: &mut dyn Write,
     family: Family,
-    flexram_layout: &[FlexRamKind],
+    flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
 ) -> io::Result<()> {
-    let itcm_count = layout_count_of(FlexRamKind::Itcm, flexram_layout);
-    let dtcm_count = layout_count_of(FlexRamKind::Dtcm, flexram_layout);
-    let ocram_count = layout_count_of(FlexRamKind::Ocram, flexram_layout);
+    let itcm_count = flexram_layout.itcm_banks();
+    let dtcm_count = flexram_layout.dtcm_banks();
+    let ocram_count = flexram_layout.ocram_banks();
 
     if itcm_count > 0 {
         let itcm = family.itcm_start_size(itcm_count);
@@ -953,13 +953,13 @@ fn write_flexram_memories(
 fn write_ecc_config(
     output: &mut dyn Write,
     family: Family,
-    flexram_layout: &[FlexRamKind],
+    flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
 ) -> io::Result<()> {
-    let itcm_count = layout_count_of(FlexRamKind::Itcm, flexram_layout);
-    let dtcm_count = layout_count_of(FlexRamKind::Dtcm, flexram_layout);
-    let ocram_count = layout_count_of(FlexRamKind::Ocram, flexram_layout);
+    let itcm_count = flexram_layout.itcm_banks();
+    let dtcm_count = flexram_layout.dtcm_banks();
+    let ocram_count = flexram_layout.ocram_banks();
     let ocram = family.ocram_start_size(ocram_count, flexram_ecc, mecc64);
 
     let itcm_ecc = itcm_count > 0 && flexram_ecc.is_enable();
@@ -1020,7 +1020,7 @@ fn write_flash_memory_map(
     output: &mut dyn Write,
     family: Family,
     flash_opts: &FlashOpts,
-    flexram_layout: &[FlexRamKind],
+    flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
 ) -> io::Result<()> {
@@ -1049,7 +1049,7 @@ fn write_flash_memory_map(
 fn write_ram_memory_map(
     output: &mut dyn Write,
     family: Family,
-    flexram_layout: &[FlexRamKind],
+    flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
 ) -> io::Result<()> {
@@ -1384,8 +1384,8 @@ impl Family {
     ///
     /// The default values represent the all-zero fuse values.
     /// See AN12077 for details.
-    pub fn default_flexram_layout(self) -> Vec<FlexRamKind> {
-        match self {
+    pub fn default_flexram_layout(self) -> FlexRamLayout {
+        FlexRamLayout(match self {
             Family::Imxrt1010 | Family::Imxrt1015 => vec![
                 FlexRamKind::Ocram,
                 FlexRamKind::Ocram,
@@ -1443,7 +1443,7 @@ impl Family {
             // Layout doesn't matter; we only have three
             // configurations.
             Family::Imxrt1180 => vec![FlexRamKind::Itcm, FlexRamKind::Dtcm],
-        }
+        })
     }
 
     /// Returns the start and size of the ITCM memory region.
@@ -1511,7 +1511,7 @@ impl Family {
 /// Banks are typically 32KiB large.
 ///
 /// If you need to control the _layout_, or assignment, of FlexRAM
-/// banks, you should define your own collection of [`FlexRamKind`]
+/// banks, you should define your own [`FlexRamLayout`]
 /// and use [`flexram_layout`](RuntimeBuilder::flexram_layout) to
 /// set the layout. If you use this to select the bank counts, the
 /// builder applies an unspecified layout.
@@ -1536,7 +1536,7 @@ pub struct FlexRamBanks {
 
 impl FlexRamBanks {
     /// Convert the banks into some kind of FlexRAM bank layout.
-    fn to_flexram_layout(self) -> Vec<FlexRamKind> {
+    fn to_flexram_layout(self) -> FlexRamLayout {
         let mut layout = Vec::with_capacity(self.ocram + self.dtcm + self.itcm);
         for _ in 0..self.ocram {
             layout.push(FlexRamKind::Ocram);
@@ -1547,14 +1547,14 @@ impl FlexRamBanks {
         for _ in 0..self.itcm {
             layout.push(FlexRamKind::Itcm);
         }
-        layout
+        FlexRamLayout(layout)
     }
 }
 
 /// Describes how a FlexRAM bank is being used.
 ///
-/// These are the elements of a "layout," usually
-/// represented by `&[FlexRamKind]`.
+/// These are the elements of a "layout," represented
+/// by [`FlexRamLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum FlexRamKind {
@@ -1571,23 +1571,74 @@ pub enum FlexRamKind {
     Itcm = 3,
 }
 
-/// Count how may RAM kinds there are in this layout.
-fn layout_count_of(kind: FlexRamKind, layout: &[FlexRamKind]) -> usize {
-    layout.iter().filter(|k| **k == kind).count()
+/// Organization of FlexRAM banks.
+///
+/// You may construct these from any iterator of [`FlexRamKind`].
+/// The runtime allocates banks in iteration order.
+///
+/// ```
+/// use imxrt_rt::{FlexRamLayout, FlexRamKind::*};
+///
+/// let my_layout = FlexRamLayout::from_iter([Itcm, Itcm, Dtcm, Dtcm, Ocram, Ocram]);
+/// ```
+///
+/// Use [`Family::default_flexram_layout`] to acquire your family's default layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlexRamLayout(Vec<FlexRamKind>);
+impl FlexRamLayout {
+    /// Count how may RAM kinds there are in this layout.
+    #[must_use]
+    fn layout_count_of(&self, kind: FlexRamKind) -> usize {
+        self.0.iter().filter(|k| **k == kind).count()
+    }
+
+    /// Returns the total number of banks.
+    #[must_use]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Counts the OCRAM banks.
+    #[must_use]
+    fn ocram_banks(&self) -> usize {
+        self.layout_count_of(FlexRamKind::Ocram)
+    }
+
+    /// Counts the ITCM banks.
+    #[must_use]
+    fn itcm_banks(&self) -> usize {
+        self.layout_count_of(FlexRamKind::Itcm)
+    }
+
+    /// Counts the DTCM banks.
+    #[must_use]
+    fn dtcm_banks(&self) -> usize {
+        self.layout_count_of(FlexRamKind::Dtcm)
+    }
+
+    /// Returns an iterator over the FlexRAM bank kinds, in order.
+    fn iter(&self) -> impl Iterator<Item = &FlexRamKind> {
+        self.0.iter()
+    }
+}
+impl FromIterator<FlexRamKind> for FlexRamLayout {
+    fn from_iter<I: IntoIterator<Item = FlexRamKind>>(iter: I) -> Self {
+        Self(Vec::from_iter(iter))
+    }
 }
 
 /// Produce the `u32` describing the FlexRAM configuration
 /// for the MCU.
-fn flexram_config(family: Family, layout: &[FlexRamKind]) -> u32 {
+fn flexram_config(family: Family, layout: &FlexRamLayout) -> u32 {
     assert!(
         layout.len() <= family.flexram_bank_count(),
         "FlexRAM layout contains too many banks for {family:?}"
     );
 
     if family == Family::Imxrt1180 {
-        let itcm_count = layout_count_of(FlexRamKind::Itcm, layout);
-        let dtcm_count = layout_count_of(FlexRamKind::Dtcm, layout);
-        let ocram_count = layout_count_of(FlexRamKind::Ocram, layout);
+        let itcm_count = layout.itcm_banks();
+        let dtcm_count = layout.dtcm_banks();
+        let ocram_count = layout.ocram_banks();
         let tcm_size = match (itcm_count, dtcm_count, ocram_count) {
             (1, 1, 0) => 0b00_u32,
             (2, 0, 0) => 0b01,
@@ -1598,7 +1649,7 @@ fn flexram_config(family: Family, layout: &[FlexRamKind]) -> u32 {
     } else {
         let mut mask = 0;
         let mut shift = 0;
-        for kind in layout {
+        for kind in layout.iter() {
             mask |= (*kind as u32) << shift;
             shift += 2;
         }
