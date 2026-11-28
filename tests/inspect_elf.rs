@@ -196,6 +196,17 @@ impl<'a> ImxrtBinary<'a> {
             .ok_or_else(|| format!("Could not find {section_name} in program").into())
     }
 
+    fn section_contents(&self, section_name: &str) -> Result<&[u8]> {
+        let sec = self
+            .section_header(section_name)
+            .ok_or_else(|| format!("Could not find {section_name} in program"))?;
+        let start = sec.sh_offset as usize;
+        let end = start + sec.sh_size as usize;
+        self.contents
+            .get(start..end)
+            .ok_or_else(|| format!("Section {section_name} is out of bounds").into())
+    }
+
     fn section_lma(&self, section_name: &str) -> u64 {
         let sec = self
             .section_header(section_name)
@@ -396,6 +407,20 @@ fn imxrt1010evk_ram() {
 
     let binary = ImxrtBinary::new(&elf, &contents);
 
+    assert_eq!(binary.flexram_config().unwrap(), 0b11_10_0101);
+    assert_eq!(
+        binary.section_contents(".probe-rs.version").unwrap(),
+        b"0.1.0"
+    );
+    assert_eq!(
+        binary.section_contents(".probe-rs.chip").unwrap(),
+        b"mimxrt1010"
+    );
+    assert_eq!(
+        binary.section_contents(".probe-rs.imxrt.flexram").unwrap(),
+        0b11_10_0101u32.to_le_bytes()
+    );
+
     assert_eq!(binary.symbol_value("__ecc_ram_config").unwrap(), 0);
     assert_eq!(binary.symbol_value("__sitcm_unused").unwrap(), 0);
     assert_eq!(binary.symbol_value("__eitcm_unused").unwrap(), 0);
@@ -518,6 +543,18 @@ fn baseline_teensy4(
     assert_eq!(
         binary.flexram_config().unwrap(),
         0b11111111_101010101010101010101010
+    );
+    assert_eq!(
+        binary.section_contents(".probe-rs.version").unwrap(),
+        b"0.1.0"
+    );
+    assert_eq!(
+        binary.section_contents(".probe-rs.chip").unwrap(),
+        b"mimxrt1060"
+    );
+    assert_eq!(
+        binary.section_contents(".probe-rs.imxrt.flexram").unwrap(),
+        0b11111111_101010101010101010101010u32.to_le_bytes()
     );
     assert_eq!(binary.symbol_value("__ecc_ram_config").unwrap(), 0);
     assert_eq!(binary.symbol_value("__sitcm_unused").unwrap(), 0);

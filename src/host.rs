@@ -811,11 +811,8 @@ impl RuntimeBuilder {
         }
 
         // Referenced in target code.
-        writeln!(
-            writer,
-            "__flexram_config = {:#010X};",
-            flexram_config(self.family, &self.flexram_layout)
-        )?;
+        let flexram_config = flexram_config(self.family, &self.flexram_layout);
+        writeln!(writer, "__flexram_config = {flexram_config:#010X};",)?;
 
         // The target runtime looks at this value to predicate some pre-init instructions.
         // Could be helpful for binary identification, but it's an undocumented feature.
@@ -834,6 +831,20 @@ impl RuntimeBuilder {
             &self.flexram_layout,
             self.flexram_ecc,
             self.mecc64,
+        )?;
+
+        // "Standard" probe-rs metadata.
+        let probe_rs_chip = LinkerBytes(self.family.probe_rs_chip());
+        let probe_rs_version = LinkerBytes(b"0.1.0");
+        writeln!(
+            writer,
+            "SECTIONS {{ .probe-rs.chip (INFO) : {{ {probe_rs_chip} }} .probe-rs.version (INFO) : {{ {probe_rs_version} }} }}"
+        )?;
+
+        // Custom probe-rs metadata.
+        writeln!(
+            writer,
+            "SECTIONS {{ .probe-rs.imxrt.flexram (INFO) : {{ LONG({flexram_config:#010X}) }} }}"
         )?;
 
         Ok(())
@@ -1052,6 +1063,17 @@ fn write_ram_memory_map(
     Ok(())
 }
 
+/// A collection of `BYTE(...)`s written into a linker script.
+struct LinkerBytes<'a>(&'a [u8]);
+impl std::fmt::Display for LinkerBytes<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for byte in self.0 {
+            write!(f, "BYTE({byte:#X});")?;
+        }
+        Ok(())
+    }
+}
+
 /// i.MX RT chip family.
 ///
 /// Chip families are designed by reference manuals and produce categories.
@@ -1091,6 +1113,21 @@ impl Family {
             Family::Imxrt1160 => 0x1160,
             Family::Imxrt1170 => 0x1170,
             Family::Imxrt1180 => 0x1180,
+        }
+    }
+    /// Returns the probe-rs chip identifier.
+    const fn probe_rs_chip(self) -> &'static [u8] {
+        match self {
+            Family::Imxrt1010 => b"mimxrt1010",
+            Family::Imxrt1015 => b"mimxrt1015",
+            Family::Imxrt1020 => b"mimxrt1020",
+            Family::Imxrt1040 => b"mimxrt1040",
+            Family::Imxrt1050 => b"mimxrt1050",
+            Family::Imxrt1060 => b"mimxrt1060",
+            Family::Imxrt1064 => b"mimxrt1064",
+            Family::Imxrt1160 => b"mimxrt1160",
+            Family::Imxrt1170 => b"mimxrt1170",
+            Family::Imxrt1180 => b"mimxrt1180",
         }
     }
     /// How many FlexRAM banks are available?

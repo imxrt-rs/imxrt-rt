@@ -24,6 +24,10 @@ your boot ROM's requirements.
 
 All sections now have a 8 byte alignment minimum.
 
+For probe-rs (0.32) compatibility, all ELFs contain probe-rs metadata supporting
+metadata API 0.1.0. The command line tool can automatically detect the chip from
+the ELF metadata.
+
 ### FlexRAM bank layouts
 
 The runtime builder lets users specify the _layout_, or assignment, of FlexRAM
