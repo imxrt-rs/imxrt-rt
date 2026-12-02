@@ -13,6 +13,7 @@ use std::{
     fmt::Display,
     fs,
     io::{self, Write},
+    ops::Range,
     path::PathBuf,
 };
 
@@ -931,19 +932,16 @@ fn write_flexram_memories(
     let ocram_count = flexram_layout.ocram_banks();
 
     if itcm_count > 0 {
-        let itcm = family.itcm_start_size(itcm_count);
+        let itcm = family.itcm_region(itcm_count);
         writeln!(output, "ITCM {itcm}")?;
     }
     if dtcm_count > 0 {
-        writeln!(
-            output,
-            "DTCM (RWX) : ORIGIN = 0x20000000, LENGTH = {:#X}",
-            dtcm_count * family.flexram_bank_size(),
-        )?;
+        let dtcm = family.dtcm_region(dtcm_count);
+        writeln!(output, "DTCM {dtcm}")?;
     }
 
-    let ocram = family.ocram_start_size(ocram_count, flexram_ecc, mecc64);
-    if ocram.size > 0 {
+    let ocram = family.ocram_region(ocram_count, flexram_ecc, mecc64);
+    if !ocram.is_empty() {
         writeln!(output, "OCRAM {ocram}",)?;
     }
     Ok(())
@@ -960,11 +958,11 @@ fn write_ecc_config(
     let itcm_count = flexram_layout.itcm_banks();
     let dtcm_count = flexram_layout.dtcm_banks();
     let ocram_count = flexram_layout.ocram_banks();
-    let ocram = family.ocram_start_size(ocram_count, flexram_ecc, mecc64);
+    let ocram = family.ocram_region(ocram_count, flexram_ecc, mecc64);
 
     let itcm_ecc = itcm_count > 0 && flexram_ecc.is_enable();
     let dtcm_ecc = dtcm_count > 0 && flexram_ecc.is_enable();
-    let ocram_ecc = ocram.size > 0 && (mecc64.is_enable() || flexram_ecc.is_enable());
+    let ocram_ecc = !ocram.is_empty() && (mecc64.is_enable() || flexram_ecc.is_enable());
     let any_ecc_ram = itcm_ecc || dtcm_ecc || ocram_ecc;
 
     if any_ecc_ram {
@@ -1217,11 +1215,11 @@ impl Family {
         }
     }
 
-    /// Computes the OCRAM start address and size, in that order.
+    /// Computes the OCRAM region.
     ///
     /// This tries to select the largest, contiguous OCRAM region. This
     /// may consider FlexRAM, dedicated OCRAM regions, and unused ECC regions.
-    const fn ocram_start_size(
+    const fn ocram_region(
         self,
         ocram_banks: usize,
         flexram_ecc: FlexRamEcc,
@@ -1336,8 +1334,7 @@ impl Family {
         };
 
         MemoryRegion {
-            start: ocram_start,
-            size: flexram_size + dedicated_ocram_size,
+            address: ocram_start..ocram_start + flexram_size + dedicated_ocram_size,
             read: true,
             write: true,
             exec: true,
@@ -1446,9 +1443,27 @@ impl Family {
         })
     }
 
-    /// Returns the start and size of the ITCM memory region.
-    const fn itcm_start_size(self, itcm_banks: usize) -> MemoryRegion {
-        let mut itcm_size = itcm_banks * self.flexram_bank_size();
+    /// Computes the size of a TCM region, in bytes.
+    ///
+    /// `banks` is how many (FlexRAM, configurable) banks are allocated.
+    const fn tcm_size(self, banks: usize) -> usize {
+        self.flexram_bank_size() * banks
+    }
+
+    /// Returns the DTCM memory region.
+    const fn dtcm_region(self, dtcm_banks: usize) -> MemoryRegion {
+        let start = 0x2000_0000;
+        MemoryRegion {
+            address: start..start + self.tcm_size(dtcm_banks),
+            read: true,
+            write: true,
+            exec: true,
+        }
+    }
+
+    /// Returns the ITCM memory region.
+    const fn itcm_region(self, itcm_banks: usize) -> MemoryRegion {
+        let mut itcm_size = self.tcm_size(itcm_banks);
         let itcm_start = match self {
             Family::Imxrt1010
             | Family::Imxrt1015
@@ -1469,8 +1484,7 @@ impl Family {
         };
 
         MemoryRegion {
-            start: itcm_start,
-            size: itcm_size,
+            address: itcm_start..itcm_start + itcm_size,
             read: true,
             write: true,
             exec: true,
@@ -1661,18 +1675,36 @@ fn flexram_config(family: Family, layout: &FlexRamLayout) -> u32 {
 ///
 /// The region has no name. Nevertheless, you can use its `Display`
 /// implementation to write it into a linker script.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct MemoryRegion {
-    /// Starting address.
-    start: usize,
-    /// Size, in bytes.
-    size: usize,
+    /// Address range.
+    address: Range<usize>,
     /// Has read access.
     read: bool,
     /// Has write access.
     write: bool,
     /// Is executable.
     exec: bool,
+}
+
+impl MemoryRegion {
+    /// Returns the size of the memory range, in bytes.
+    #[must_use]
+    fn len(&self) -> usize {
+        self.address.len()
+    }
+
+    /// Returns the starting address of the memory range.
+    #[must_use]
+    fn start(&self) -> usize {
+        self.address.start
+    }
+
+    /// Indicates if this memory range is empty.
+    #[must_use]
+    fn is_empty(&self) -> bool {
+        self.address.is_empty()
+    }
 }
 
 impl std::fmt::Display for MemoryRegion {
@@ -1688,7 +1720,8 @@ impl std::fmt::Display for MemoryRegion {
         write!(
             f,
             " : ORIGIN = {:#X}, LENGTH = {:#X}",
-            self.start, self.size
+            self.start(),
+            self.len()
         )?;
 
         Ok(())
@@ -1871,18 +1904,33 @@ mod tests {
     }
 
     #[test]
-    fn itcm_start_size() {
+    fn dtcm_region() {
+        for family in MOST_FAMILIES {
+            for dtcm_banks in 0..=family.flexram_bank_count() {
+                let dtcm = family.dtcm_region(dtcm_banks);
+                assert_eq!(dtcm.start(), 0x2000_0000);
+                assert_eq!(dtcm.len(), 32 * 1024 * dtcm_banks);
+            }
+        }
+
+        let family = Family::Imxrt1180;
+        for dtcm_banks in 0..=family.flexram_bank_count() {
+            let dtcm = family.dtcm_region(dtcm_banks);
+            assert_eq!(dtcm.start(), 0x2000_0000);
+            assert_eq!(dtcm.len(), 128 * 1024 * dtcm_banks);
+        }
+    }
+
+    #[test]
+    fn itcm_region() {
         // Most parts have an ITCM that could touch address 0.
         // However, the implementation reserves an MPU region
         // at address 0.
         for family in MOST_FAMILIES {
             for itcm_banks in 0..=family.flexram_bank_count() {
-                let itcm = family.itcm_start_size(itcm_banks);
-                assert_eq!(itcm.start, 32);
-                assert_eq!(
-                    itcm.size,
-                    (family.flexram_bank_size() * itcm_banks).saturating_sub(32)
-                );
+                let itcm = family.itcm_region(itcm_banks);
+                assert_eq!(itcm.start(), 32);
+                assert_eq!(itcm.len(), (32 * 1024 * itcm_banks).saturating_sub(32));
             }
         }
 
@@ -1890,9 +1938,9 @@ mod tests {
         // are properly configured.
         let family = Family::Imxrt1180;
         for itcm_banks in 0..=family.flexram_bank_count() {
-            let itcm = family.itcm_start_size(itcm_banks);
-            assert_ne!(itcm.start, 0);
-            assert_eq!(itcm.size, family.flexram_bank_size() * itcm_banks);
+            let itcm = family.itcm_region(itcm_banks);
+            assert_ne!(itcm.start(), 0);
+            assert_eq!(itcm.len(), 128 * 1024 * itcm_banks);
         }
     }
 
@@ -1921,7 +1969,7 @@ mod tests {
     }
 
     #[test]
-    fn ocram_start_size() {
+    fn ocram_region() {
         let cases = [
             (Family::Imxrt1010, 0x2020_0000, 64),
             (Family::Imxrt1015, 0x2020_0000, 64),
@@ -1939,44 +1987,44 @@ mod tests {
 
             let ocram_size = ocram_size_kib * 1024;
             let ocram =
-                family.ocram_start_size(default_banks.ocram, FlexRamEcc::Disable, Mecc64::Disable);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+                family.ocram_region(default_banks.ocram, FlexRamEcc::Disable, Mecc64::Disable);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
 
             // Add an OCRAM bank.
-            let ocram_size = ocram_size_kib * 1024 + family.flexram_bank_size();
-            let ocram = family.ocram_start_size(
+            let ocram_size = ocram_size_kib * 1024 + 32 * 1024;
+            let ocram = family.ocram_region(
                 default_banks.ocram + 1,
                 FlexRamEcc::Disable,
                 Mecc64::Disable,
             );
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
 
             // Take away an OCRAM bank. Show a smaller size.
             if default_banks.ocram > 0 {
-                let ocram_size = ocram_size_kib * 1024 - family.flexram_bank_size();
-                let ocram = family.ocram_start_size(
+                let ocram_size = ocram_size_kib * 1024 - 32 * 1024;
+                let ocram = family.ocram_region(
                     default_banks.ocram - 1,
                     FlexRamEcc::Disable,
                     Mecc64::Disable,
                 );
-                assert_eq!(ocram.start, ocram_start);
-                assert_eq!(ocram.size, ocram_size);
+                assert_eq!(ocram.start(), ocram_start);
+                assert_eq!(ocram.len(), ocram_size);
             }
         }
     }
 
     /// Can't resize OCRAM on this part.
     #[test]
-    fn ocram_start_size_1180() {
+    fn ocram_region_1180() {
         let cases = [(Family::Imxrt1180, 0x2048_4000, 512 + 256 - 16)];
 
         for (family, ocram_start, ocram_size_kib) in cases {
             let ocram_size = ocram_size_kib * 1024;
-            let ocram = family.ocram_start_size(0, FlexRamEcc::Disable, Mecc64::Disable);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            let ocram = family.ocram_region(0, FlexRamEcc::Disable, Mecc64::Disable);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
         }
     }
 
@@ -1995,15 +2043,15 @@ mod tests {
             let default_banks = family.default_flexram_banks();
 
             let ocram_size = ocram_size_kib * 1024;
-            let ocram = family.ocram_start_size(default_banks.ocram, flexram_ecc, mecc64);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            let ocram = family.ocram_region(default_banks.ocram, flexram_ecc, mecc64);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
 
             // Even if we add an OCRAM bank, we can't connect the memory
             // regions. The size is the dedicated OCRAM region.
-            let ocram = family.ocram_start_size(default_banks.ocram + 1, flexram_ecc, mecc64);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            let ocram = family.ocram_region(default_banks.ocram + 1, flexram_ecc, mecc64);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
         }
     }
 
@@ -2027,15 +2075,15 @@ mod tests {
             let default_banks = family.default_flexram_banks();
 
             let ocram_size = ocram_size_kib * 1024;
-            let ocram = family.ocram_start_size(default_banks.ocram, flexram_ecc, mecc64);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            let ocram = family.ocram_region(default_banks.ocram, flexram_ecc, mecc64);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
 
             // Even if we add an OCRAM bank, we can't connect the memory
             // regions. The size is the dedicated OCRAM region.
-            let ocram = family.ocram_start_size(default_banks.ocram + 1, flexram_ecc, mecc64);
-            assert_eq!(ocram.start, ocram_start);
-            assert_eq!(ocram.size, ocram_size);
+            let ocram = family.ocram_region(default_banks.ocram + 1, flexram_ecc, mecc64);
+            assert_eq!(ocram.start(), ocram_start);
+            assert_eq!(ocram.len(), ocram_size);
         }
     }
 
