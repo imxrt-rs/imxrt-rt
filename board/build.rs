@@ -34,12 +34,23 @@ fn main() {
     for feature in features.iter() {
         match feature.as_str() {
             "teensy4" => {
-                imxrt_rt::RuntimeBuilder::from_flexspi(imxrt_rt::Family::Imxrt1060, 1984 * 1024)
-                    .flexram_banks(imxrt_rt::FlexRamBanks {
-                        ocram: 0,
-                        dtcm: 12,
-                        itcm: 4,
-                    })
+                let family = imxrt_rt::Family::Imxrt1060;
+                let flexram_banks = imxrt_rt::FlexRamBanks {
+                    ocram: 0,
+                    dtcm: 12,
+                    itcm: 4,
+                };
+                let mut ocram_bounds = family.ocram_memory_capacity(
+                    &flexram_banks.to_flexram_layout(),
+                    imxrt_rt::FlexRamEcc::Disable,
+                    imxrt_rt::Mecc64::Disable,
+                );
+                if cfg!(feature = "__bootrom_reservation") {
+                    ocram_bounds.start += 48 * 1024;
+                }
+                imxrt_rt::RuntimeBuilder::from_flexspi(family, 1984 * 1024)
+                    .flexram_banks(flexram_banks)
+                    .ocram_bound(ocram_bounds)
                     .heap_size(1024)
                     .text(imxrt_rt::Memory::Flash)
                     .rodata(imxrt_rt::Memory::Dtcm)

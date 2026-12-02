@@ -13,8 +13,9 @@ use std::{
     fmt::Display,
     fs,
     io::{self, Write},
-    ops::Range,
+    ops::{Bound, Range, RangeBounds},
     path::PathBuf,
+    rc::Rc,
 };
 
 /// Memory partitions.
@@ -249,6 +250,64 @@ impl FlexRamEcc {
     }
 }
 
+/// A simpler, dyn-compatible RangeBound.
+trait SimpleRangeBounds<T> {
+    fn start_bound(&self) -> Bound<&T>;
+    fn end_bound(&self) -> Bound<&T>;
+}
+
+impl<T, X> SimpleRangeBounds<T> for X
+where
+    X: RangeBounds<T>,
+{
+    fn start_bound(&self) -> Bound<&T> {
+        <X as RangeBounds<T>>::start_bound(self)
+    }
+    fn end_bound(&self) -> Bound<&T> {
+        <X as RangeBounds<T>>::end_bound(self)
+    }
+}
+
+/// Describes a user-specified memory bound.
+#[repr(transparent)]
+#[derive(Clone)]
+struct MemoryBounds(Rc<dyn SimpleRangeBounds<usize>>);
+
+impl std::fmt::Debug for MemoryBounds {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("MemoryBounds")
+            .field(&self.0.start_bound())
+            .field(&self.0.end_bound())
+            .finish()
+    }
+}
+
+impl std::cmp::PartialEq for MemoryBounds {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.start_bound() == other.0.start_bound() && self.0.end_bound() == other.0.end_bound()
+    }
+}
+impl std::cmp::Eq for MemoryBounds {}
+
+/// Bound the subrange within the given range.
+fn into_subrange<T: SimpleRangeBounds<usize> + ?Sized>(
+    range: &Range<usize>,
+    subrange: &T,
+) -> Range<usize> {
+    let start = match subrange.start_bound() {
+        Bound::Included(start) => range.start.max(*start).min(range.end),
+        // I guess someone could implement their RangeBounds this way...
+        Bound::Excluded(start) => range.start.max(start.saturating_add(1)).min(range.end),
+        Bound::Unbounded => range.start.min(range.end),
+    };
+    let end = match subrange.end_bound() {
+        Bound::Included(end) => range.end.min(end.saturating_add(1)).max(start),
+        Bound::Excluded(end) => range.end.min(*end).max(start),
+        Bound::Unbounded => range.end.max(start),
+    };
+    start..end
+}
+
 /// Builder for the i.MX RT runtime.
 ///
 /// `RuntimeBuilder` let you assign sections to memory regions. It also lets
@@ -299,6 +358,7 @@ impl FlexRamEcc {
 /// b.device_script_name("device.x");
 /// b.flexram_ecc(FlexRamEcc::Disable);
 /// b.mecc64(Mecc64::Disable);
+/// b.ocram_bound(..);
 ///
 /// assert_eq!(b, RuntimeBuilder::from_flexspi(family, FLASH_SIZE));
 /// ```
@@ -421,6 +481,7 @@ pub struct RuntimeBuilder {
     device_script_name: String,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
+    ocram_bounds: MemoryBounds,
 }
 
 const DEFAULT_LINKER_SCRIPT_NAME: &str = "imxrt-link.x";
@@ -446,6 +507,7 @@ impl RuntimeBuilder {
             device_script_name: DEFAULT_DEVICE_SCRIPT_NAME.into(),
             flexram_ecc: FlexRamEcc::Disable,
             mecc64: Mecc64::Disable,
+            ocram_bounds: MemoryBounds(Rc::new(..)),
         }
     }
 
@@ -656,6 +718,46 @@ impl RuntimeBuilder {
         self
     }
 
+    /// Bound the OCRAM memory range for this runtime.
+    ///
+    /// The range includes two absolute addresses. They're expected to reside
+    /// within OCRAM. To understand the OCRAM region for your intended runtime,
+    /// use [`Family::ocram_memory_capacity`].
+    ///
+    /// If either end is unbounded, the implementation clamps the bound to
+    /// the region's capacity. Use this as a "don't care" hint. The default
+    /// value is `..`.
+    ///
+    /// The implementation clamps your OCRAM within the available capacity. If
+    /// your range is empty or doesn't overlap with the possible OCRAM memory,
+    /// the builder applies the FlexRAM allocations, but your runtime won't be
+    /// able to allocate sections into OCRAM.
+    ///
+    /// # Example
+    ///
+    /// Reserve the start of OCRAM for the boot ROM. The size of the reservation
+    /// depends on your part and boot ROM; consult your reference manual.
+    ///
+    /// ```no_run
+    /// use imxrt_rt::{RuntimeBuilder, Family, FlexRamEcc, Mecc64};
+    ///
+    /// const RESERVATION: usize = 48 * 1024;
+    /// const FAMILY: Family = Family::Imxrt1060;
+    ///
+    /// let layout = FAMILY.default_flexram_layout();
+    /// let mut bounds = FAMILY.ocram_memory_capacity(&layout, FlexRamEcc::Disable, Mecc64::Disable);
+    /// bounds.start += RESERVATION;
+    ///
+    /// RuntimeBuilder::from_flexspi(FAMILY, 16 * 1024)
+    ///     .ocram_bound(bounds)
+    ///     // ...
+    ///     # .build().unwrap();
+    /// ```
+    pub fn ocram_bound<T: RangeBounds<usize> + 'static>(&mut self, range: T) -> &mut Self {
+        self.ocram_bounds = MemoryBounds(Rc::new(range));
+        self
+    }
+
     /// Commit the runtime configuration.
     ///
     /// `build()` ensures that the generated linker script is available to the
@@ -722,6 +824,7 @@ impl RuntimeBuilder {
                 &self.flexram_layout,
                 self.flexram_ecc,
                 self.mecc64,
+                &self.ocram_bounds,
             )?;
 
             if flash_opts.boot_header {
@@ -746,6 +849,7 @@ impl RuntimeBuilder {
                 &self.flexram_layout,
                 self.flexram_ecc,
                 self.mecc64,
+                &self.ocram_bounds,
             )?;
         }
 
@@ -806,6 +910,7 @@ impl RuntimeBuilder {
             &self.flexram_layout,
             self.flexram_ecc,
             self.mecc64,
+            &self.ocram_bounds,
         )?;
 
         // "Standard" probe-rs metadata.
@@ -900,6 +1005,7 @@ fn write_flexram_memories(
     flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
+    ocram_bounds: &MemoryBounds,
 ) -> io::Result<()> {
     let itcm_count = flexram_layout.itcm_banks();
     let dtcm_count = flexram_layout.dtcm_banks();
@@ -914,7 +1020,9 @@ fn write_flexram_memories(
         writeln!(output, "DTCM {dtcm}")?;
     }
 
-    let ocram = family.ocram_region(ocram_count, flexram_ecc, mecc64);
+    let ocram = family
+        .ocram_region(ocram_count, flexram_ecc, mecc64)
+        .bounded(ocram_bounds);
     if !ocram.is_empty() {
         writeln!(output, "OCRAM {ocram}",)?;
     }
@@ -928,11 +1036,14 @@ fn write_ecc_config(
     flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
+    ocram_bounds: &MemoryBounds,
 ) -> io::Result<()> {
     let itcm_count = flexram_layout.itcm_banks();
     let dtcm_count = flexram_layout.dtcm_banks();
     let ocram_count = flexram_layout.ocram_banks();
-    let ocram = family.ocram_region(ocram_count, flexram_ecc, mecc64);
+    let ocram = family
+        .ocram_region(ocram_count, flexram_ecc, mecc64)
+        .bounded(ocram_bounds);
 
     let itcm_ecc = itcm_count > 0 && flexram_ecc.is_enable();
     let dtcm_ecc = dtcm_count > 0 && flexram_ecc.is_enable();
@@ -995,6 +1106,7 @@ fn write_flash_memory_map(
     flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
+    ocram_bounds: &MemoryBounds,
 ) -> io::Result<()> {
     writeln!(
         output,
@@ -1008,7 +1120,14 @@ fn write_flash_memory_map(
         flash_opts.flash_origin(family).expect("Already checked"),
         flash_opts.size
     )?;
-    write_flexram_memories(output, family, flexram_layout, flexram_ecc, mecc64)?;
+    write_flexram_memories(
+        output,
+        family,
+        flexram_layout,
+        flexram_ecc,
+        mecc64,
+        ocram_bounds,
+    )?;
     writeln!(output, "}}")?;
     writeln!(output, "__fcb_offset = {:#X};", family.fcb_offset())?;
     Ok(())
@@ -1024,13 +1143,21 @@ fn write_ram_memory_map(
     flexram_layout: &FlexRamLayout,
     flexram_ecc: FlexRamEcc,
     mecc64: Mecc64,
+    ocram_bounds: &MemoryBounds,
 ) -> io::Result<()> {
     writeln!(
         output,
         "/* Memory map for '{family:?}' that executes from RAM. */",
     )?;
     writeln!(output, "MEMORY {{")?;
-    write_flexram_memories(output, family, flexram_layout, flexram_ecc, mecc64)?;
+    write_flexram_memories(
+        output,
+        family,
+        flexram_layout,
+        flexram_ecc,
+        mecc64,
+        ocram_bounds,
+    )?;
     writeln!(output, "}}")?;
     Ok(())
 }
@@ -1484,6 +1611,25 @@ impl Family {
     pub fn flexspi_start_addr(self, flexspi: FlexSpi) -> Option<u32> {
         flexspi.start_address(self)
     }
+
+    /// Returns the OCRAM memory capacity available for this family.
+    ///
+    /// This varies as you change FlexRAM layouts and enable ECC. It represents
+    /// the capacity, or maximum number of bytes, that _could_ be allocated in
+    /// OCRAM.
+    ///
+    /// # Panics
+    ///
+    /// Panics if ECC RAM is active yet unsupported by the chip family.
+    pub fn ocram_memory_capacity(
+        &self,
+        layout: &FlexRamLayout,
+        flexram_ecc: FlexRamEcc,
+        mecc64: Mecc64,
+    ) -> Range<usize> {
+        self.ocram_region(layout.ocram_banks(), flexram_ecc, mecc64)
+            .address
+    }
 }
 
 /// FlexRAM bank allocations.
@@ -1524,7 +1670,7 @@ pub struct FlexRamBanks {
 
 impl FlexRamBanks {
     /// Convert the banks into some kind of FlexRAM bank layout.
-    fn to_flexram_layout(self) -> FlexRamLayout {
+    pub fn to_flexram_layout(self) -> FlexRamLayout {
         let mut layout = Vec::with_capacity(self.ocram + self.dtcm + self.itcm);
         for _ in 0..self.ocram {
             layout.push(FlexRamKind::Ocram);
@@ -1679,6 +1825,13 @@ impl MemoryRegion {
     fn is_empty(&self) -> bool {
         self.address.is_empty()
     }
+
+    fn bounded(self, bounds: &MemoryBounds) -> Self {
+        Self {
+            address: into_subrange(&self.address, &*bounds.0),
+            ..self
+        }
+    }
 }
 
 impl std::fmt::Display for MemoryRegion {
@@ -1704,7 +1857,7 @@ impl std::fmt::Display for MemoryRegion {
 
 #[cfg(test)]
 mod tests {
-    use crate::{FlexRamEcc, Mecc64, Memory};
+    use crate::{FlexRamEcc, Mecc64, Memory, host::into_subrange};
 
     use super::{Family, FlexRamBanks, RuntimeBuilder};
     use std::{error, io};
@@ -2093,5 +2246,56 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn into_subrange_works() {
+        let range = 5_usize..10;
+
+        assert_eq!(into_subrange(&range, &range), range);
+        assert_eq!(into_subrange(&range, &(0..20)), range);
+        assert_eq!(into_subrange(&range, &(0..=20)), range);
+        assert_eq!(into_subrange(&range, &(..)), range);
+        assert_eq!(into_subrange(&range, &(..=usize::MAX)), range);
+        assert_eq!(into_subrange(&range, &(..400)), range);
+        assert_eq!(into_subrange(&range, &(..=400)), range);
+        assert_eq!(into_subrange(&range, &(3..)), range);
+
+        assert_eq!(into_subrange(&range, &(6..8)), 6..8);
+        assert_eq!(into_subrange(&range, &(6..=8)), 6..9);
+
+        assert_eq!(into_subrange(&range, &(8..9)), 8..9);
+        assert_eq!(into_subrange(&range, &(8..=9)), 8..10);
+        assert_eq!(into_subrange(&range, &(8..10)), 8..10);
+        assert_eq!(into_subrange(&range, &(8..=10)), 8..10);
+
+        assert_eq!(into_subrange(&range, &(0..7)), 5..7);
+        assert_eq!(into_subrange(&range, &(0..=7)), 5..8);
+
+        assert_eq!(into_subrange(&range, &(8..30)), 8..10);
+        assert_eq!(into_subrange(&range, &(8..=30)), 8..10);
+
+        // I mostly care that these are empty, but it's helpful
+        // to see what specific values it'll produce.
+        assert_eq!(into_subrange(&range, &(0..0)), 5..5);
+        assert_eq!(into_subrange(&range, &(0..=0)), 5..5);
+        assert_eq!(into_subrange(&range, &(0..4)), 5..5);
+        assert_eq!(into_subrange(&range, &(0..=4)), 5..5);
+        assert_eq!(into_subrange(&range, &(11..20)), 10..10);
+        assert_eq!(into_subrange(&range, &(11..=20)), 10..10);
+        assert_eq!(into_subrange(&range, &(20..20)), 10..10);
+        assert_eq!(into_subrange(&range, &(20..=20)), 10..10);
+
+        struct ExclusiveStartRange(core::ops::Range<usize>);
+        impl super::RangeBounds<usize> for ExclusiveStartRange {
+            fn start_bound(&self) -> core::ops::Bound<&usize> {
+                core::ops::Bound::Excluded(&self.0.start)
+            }
+            fn end_bound(&self) -> core::ops::Bound<&usize> {
+                self.0.end_bound()
+            }
+        }
+        assert_eq!(into_subrange(&range, &ExclusiveStartRange(6..10)), 7..10);
+        assert_eq!(into_subrange(&range, &ExclusiveStartRange(6..9)), 7..9);
     }
 }
