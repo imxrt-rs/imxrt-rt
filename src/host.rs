@@ -427,11 +427,7 @@ const DEFAULT_LINKER_SCRIPT_NAME: &str = "imxrt-link.x";
 const DEFAULT_DEVICE_SCRIPT_NAME: &str = "device.x";
 
 impl RuntimeBuilder {
-    /// Creates a runtime that can execute and load contents from
-    /// FlexSPI flash.
-    ///
-    /// `flash_size` is the size of your flash component, in bytes.
-    pub fn from_flexspi(family: Family, flash_size: usize) -> Self {
+    fn new(family: Family, flash_opts: Option<FlashOpts>) -> Self {
         Self {
             family,
             flexram_layout: family.default_flexram_layout(),
@@ -445,17 +441,28 @@ impl RuntimeBuilder {
             stack_size: EnvOverride::new(8 * 1024),
             heap: Memory::Dtcm,
             heap_size: EnvOverride::new(0),
-            flash_opts: Some(FlashOpts {
-                size: flash_size,
-                offset: 0,
-                boot_header: true,
-                flexspi: FlexSpi::family_default(family),
-            }),
+            flash_opts,
             linker_script_name: DEFAULT_LINKER_SCRIPT_NAME.into(),
             device_script_name: DEFAULT_DEVICE_SCRIPT_NAME.into(),
             flexram_ecc: FlexRamEcc::Disable,
             mecc64: Mecc64::Disable,
         }
+    }
+
+    /// Creates a runtime that can execute and load contents from
+    /// FlexSPI flash.
+    ///
+    /// `flash_size` is the size of your flash component, in bytes.
+    pub fn from_flexspi(family: Family, flash_size: usize) -> Self {
+        Self::new(
+            family,
+            Some(FlashOpts {
+                size: flash_size,
+                offset: 0,
+                boot_header: true,
+                flexspi: FlexSpi::family_default(family),
+            }),
+        )
     }
 
     /// Allocate a flash partition for this program to be booted by your software.
@@ -472,53 +479,20 @@ impl RuntimeBuilder {
     /// To compute a partition offset from two absolute flash addresses, use
     /// [`Family::flexspi_start_addr`] to learn the FlexSPI starting address.
     pub fn in_flash(family: Family, partition_size: usize, partition_offset: u32) -> Self {
-        Self {
+        Self::new(
             family,
-            flexram_layout: family.default_flexram_layout(),
-            text: Memory::Itcm,
-            rodata: Memory::Ocram,
-            data: Memory::Ocram,
-            vectors: Memory::Dtcm,
-            bss: Memory::Ocram,
-            uninit: Memory::Ocram,
-            stack: Memory::Dtcm,
-            stack_size: EnvOverride::new(8 * 1024),
-            heap: Memory::Dtcm,
-            heap_size: EnvOverride::new(0),
-            flash_opts: Some(FlashOpts {
+            Some(FlashOpts {
                 size: partition_size,
                 offset: partition_offset,
                 boot_header: false,
                 flexspi: FlexSpi::family_default(family),
             }),
-            linker_script_name: DEFAULT_LINKER_SCRIPT_NAME.into(),
-            device_script_name: DEFAULT_DEVICE_SCRIPT_NAME.into(),
-            flexram_ecc: FlexRamEcc::Disable,
-            mecc64: Mecc64::Disable,
-        }
+        )
     }
 
     /// Create a runtime that executes from RAM.
     pub fn from_ram(family: Family) -> Self {
-        Self {
-            family,
-            flexram_layout: family.default_flexram_layout(),
-            text: Memory::Itcm,
-            rodata: Memory::Ocram,
-            data: Memory::Ocram,
-            vectors: Memory::Dtcm,
-            bss: Memory::Ocram,
-            uninit: Memory::Ocram,
-            stack: Memory::Dtcm,
-            stack_size: EnvOverride::new(8 * 1024),
-            heap: Memory::Dtcm,
-            heap_size: EnvOverride::new(0),
-            flash_opts: None,
-            linker_script_name: DEFAULT_LINKER_SCRIPT_NAME.into(),
-            device_script_name: DEFAULT_DEVICE_SCRIPT_NAME.into(),
-            flexram_ecc: FlexRamEcc::Disable,
-            mecc64: Mecc64::Disable,
-        }
+        Self::new(family, None)
     }
 
     /// Set the FlexRAM bank allocation.
