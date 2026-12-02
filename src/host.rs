@@ -1659,6 +1659,7 @@ mod tests {
         Family::Imxrt1050,
         Family::Imxrt1060,
         Family::Imxrt1064,
+        Family::Imxrt1160,
         Family::Imxrt1170,
         // Imxrt1180 wasn't ever tested here.
     ];
