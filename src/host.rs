@@ -817,15 +817,7 @@ impl RuntimeBuilder {
         self.check_configurations()?;
 
         if let Some(flash_opts) = &self.flash_opts {
-            write_flash_memory_map(
-                writer,
-                self.family,
-                flash_opts,
-                &self.flexram_layout,
-                self.flexram_ecc,
-                self.mecc64,
-                &self.ocram_bounds,
-            )?;
+            self.write_flash_memory_map(writer, flash_opts)?;
 
             if flash_opts.boot_header {
                 let boot_header_x = match self.family {
@@ -843,14 +835,7 @@ impl RuntimeBuilder {
                 writer.write_all(boot_header_x)?;
             }
         } else {
-            write_ram_memory_map(
-                writer,
-                self.family,
-                &self.flexram_layout,
-                self.flexram_ecc,
-                self.mecc64,
-                &self.ocram_bounds,
-            )?;
+            self.write_ram_memory_map(writer)?;
         }
 
         if cfg!(feature = "device") {
@@ -904,14 +889,7 @@ impl RuntimeBuilder {
         // the back. We're using a linker script to figure out the spans of
         // unused RAM regions for zeroing. We need the other sections placed
         // before we do that.
-        write_ecc_config(
-            writer,
-            self.family,
-            &self.flexram_layout,
-            self.flexram_ecc,
-            self.mecc64,
-            &self.ocram_bounds,
-        )?;
+        self.write_ecc_config(writer)?;
 
         // "Standard" probe-rs metadata.
         let probe_rs_chip = LinkerBytes(self.family.probe_rs_chip());
@@ -995,171 +973,142 @@ impl RuntimeBuilder {
     }
 }
 
-/// Write RAM-like memory blocks.
-///
-/// Skips a section if there's no FlexRAM block allocated. If a user references one
-/// of this skipped sections, linking fails.
-fn write_flexram_memories(
-    output: &mut dyn Write,
-    family: Family,
-    flexram_layout: &FlexRamLayout,
-    flexram_ecc: FlexRamEcc,
-    mecc64: Mecc64,
-    ocram_bounds: &MemoryBounds,
-) -> io::Result<()> {
-    let itcm_count = flexram_layout.itcm_banks();
-    let dtcm_count = flexram_layout.dtcm_banks();
-    let ocram_count = flexram_layout.ocram_banks();
+impl RuntimeBuilder {
+    /// Write RAM-like memory blocks.
+    ///
+    /// Skips a section if there's no FlexRAM block allocated. If a user references one
+    /// of this skipped sections, linking fails.
+    fn write_flexram_memories(&self, output: &mut dyn Write) -> io::Result<()> {
+        let itcm_count = self.flexram_layout.itcm_banks();
+        let dtcm_count = self.flexram_layout.dtcm_banks();
+        let ocram_count = self.flexram_layout.ocram_banks();
 
-    if itcm_count > 0 {
-        let itcm = family.itcm_region(itcm_count);
-        writeln!(output, "ITCM {itcm}")?;
+        if itcm_count > 0 {
+            let itcm = self.family.itcm_region(itcm_count);
+            writeln!(output, "ITCM {itcm}")?;
+        }
+        if dtcm_count > 0 {
+            let dtcm = self.family.dtcm_region(dtcm_count);
+            writeln!(output, "DTCM {dtcm}")?;
+        }
+
+        let ocram = self
+            .family
+            .ocram_region(ocram_count, self.flexram_ecc, self.mecc64)
+            .bounded(&self.ocram_bounds);
+        if !ocram.is_empty() {
+            writeln!(output, "OCRAM {ocram}",)?;
+        }
+        Ok(())
     }
-    if dtcm_count > 0 {
-        let dtcm = family.dtcm_region(dtcm_count);
-        writeln!(output, "DTCM {dtcm}")?;
+
+    /// Generate the symbol content for ECC RAM configurations.
+    fn write_ecc_config(&self, output: &mut dyn Write) -> io::Result<()> {
+        let flexram_ecc = self.flexram_ecc;
+        let mecc64 = self.mecc64;
+        let itcm_count = self.flexram_layout.itcm_banks();
+        let dtcm_count = self.flexram_layout.dtcm_banks();
+        let ocram_count = self.flexram_layout.ocram_banks();
+        let ocram = self
+            .family
+            .ocram_region(ocram_count, flexram_ecc, mecc64)
+            .bounded(&self.ocram_bounds);
+
+        let itcm_ecc = itcm_count > 0 && flexram_ecc.is_enable();
+        let dtcm_ecc = dtcm_count > 0 && flexram_ecc.is_enable();
+        let ocram_ecc = !ocram.is_empty() && (mecc64.is_enable() || flexram_ecc.is_enable());
+        let any_ecc_ram = itcm_ecc || dtcm_ecc || ocram_ecc;
+
+        if any_ecc_ram {
+            writeln!(output, "SECTIONS {{")?;
+        }
+        if itcm_ecc {
+            writeln!(
+                output,
+                "  .unused.itcm (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __sitcm_unused = .; . = ORIGIN(ITCM) + LENGTH(ITCM); __eitcm_unused = .; }} > ITCM"
+            )?;
+        } else {
+            writeln!(output, "__sitcm_unused = 0; __eitcm_unused = 0;")?;
+        }
+        if dtcm_ecc {
+            writeln!(
+                output,
+                "  .unused.dtcm (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __sdtcm_unused = .; . = ORIGIN(DTCM) + LENGTH(DTCM); __edtcm_unused = .; }} > DTCM"
+            )?;
+        } else {
+            writeln!(output, "__sdtcm_unused = 0; __edtcm_unused = 0;")?;
+        }
+        if ocram_ecc {
+            writeln!(
+                output,
+                "  .unused.ocram (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __socram_unused = .; . = ORIGIN(OCRAM) + LENGTH(OCRAM); __eocram_unused = .; }} > OCRAM"
+            )?;
+        } else {
+            writeln!(output, "__socram_unused = 0; __eocram_unused = 0;")?;
+        }
+        if any_ecc_ram {
+            writeln!(output, "}}")?;
+        }
+
+        let mut ecc_ram_config = 0_u32;
+        if itcm_ecc {
+            ecc_ram_config |= crate::ECC_ITCM_ACTIVE;
+        }
+
+        if dtcm_ecc {
+            ecc_ram_config |= crate::ECC_DTCM_ACTIVE;
+        }
+
+        if ocram_ecc {
+            ecc_ram_config |= crate::ECC_OCRAM_ACTIVE;
+        }
+
+        writeln!(output, "__ecc_ram_config = {ecc_ram_config:#010X};")?;
+        Ok(())
     }
 
-    let ocram = family
-        .ocram_region(ocram_count, flexram_ecc, mecc64)
-        .bounded(ocram_bounds);
-    if !ocram.is_empty() {
-        writeln!(output, "OCRAM {ocram}",)?;
-    }
-    Ok(())
-}
-
-/// Generate the symbol content for ECC RAM configurations.
-fn write_ecc_config(
-    output: &mut dyn Write,
-    family: Family,
-    flexram_layout: &FlexRamLayout,
-    flexram_ecc: FlexRamEcc,
-    mecc64: Mecc64,
-    ocram_bounds: &MemoryBounds,
-) -> io::Result<()> {
-    let itcm_count = flexram_layout.itcm_banks();
-    let dtcm_count = flexram_layout.dtcm_banks();
-    let ocram_count = flexram_layout.ocram_banks();
-    let ocram = family
-        .ocram_region(ocram_count, flexram_ecc, mecc64)
-        .bounded(ocram_bounds);
-
-    let itcm_ecc = itcm_count > 0 && flexram_ecc.is_enable();
-    let dtcm_ecc = dtcm_count > 0 && flexram_ecc.is_enable();
-    let ocram_ecc = !ocram.is_empty() && (mecc64.is_enable() || flexram_ecc.is_enable());
-    let any_ecc_ram = itcm_ecc || dtcm_ecc || ocram_ecc;
-
-    if any_ecc_ram {
-        writeln!(output, "SECTIONS {{")?;
-    }
-    if itcm_ecc {
+    /// Generate a linker script MEMORY command that includes a FLASH block.
+    fn write_flash_memory_map(
+        &self,
+        output: &mut dyn Write,
+        flash_opts: &FlashOpts,
+    ) -> io::Result<()> {
         writeln!(
             output,
-            "  .unused.itcm (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __sitcm_unused = .; . = ORIGIN(ITCM) + LENGTH(ITCM); __eitcm_unused = .; }} > ITCM"
+            "/* Memory map for '{:?}' with custom flash length {}. */",
+            self.family, flash_opts.size
         )?;
-    } else {
-        writeln!(output, "__sitcm_unused = 0; __eitcm_unused = 0;")?;
-    }
-    if dtcm_ecc {
+        writeln!(output, "MEMORY {{")?;
         writeln!(
             output,
-            "  .unused.dtcm (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __sdtcm_unused = .; . = ORIGIN(DTCM) + LENGTH(DTCM); __edtcm_unused = .; }} > DTCM"
+            "FLASH (RX) : ORIGIN = {:#X}, LENGTH = {:#X}",
+            flash_opts
+                .flash_origin(self.family)
+                .expect("Already checked"),
+            flash_opts.size
         )?;
-    } else {
-        writeln!(output, "__sdtcm_unused = 0; __edtcm_unused = 0;")?;
-    }
-    if ocram_ecc {
-        writeln!(
-            output,
-            "  .unused.ocram (NOLOAD) : ALIGN(8) {{ . = ALIGN(8); __socram_unused = .; . = ORIGIN(OCRAM) + LENGTH(OCRAM); __eocram_unused = .; }} > OCRAM"
-        )?;
-    } else {
-        writeln!(output, "__socram_unused = 0; __eocram_unused = 0;")?;
-    }
-    if any_ecc_ram {
+        self.write_flexram_memories(output)?;
         writeln!(output, "}}")?;
+        writeln!(output, "__fcb_offset = {:#X};", self.family.fcb_offset())?;
+        Ok(())
     }
 
-    let mut ecc_ram_config = 0_u32;
-    if itcm_ecc {
-        ecc_ram_config |= crate::ECC_ITCM_ACTIVE;
+    /// Generate a linker script MEMORY command that supports RAM execution.
+    ///
+    /// It's like [`write_flash_memory_map`](Self::write_flash_memory_map), but
+    /// it doesn't include the flash important tidbits.
+    fn write_ram_memory_map(&self, output: &mut dyn Write) -> io::Result<()> {
+        writeln!(
+            output,
+            "/* Memory map for '{:?}' that executes from RAM. */",
+            self.family,
+        )?;
+
+        writeln!(output, "MEMORY {{")?;
+        self.write_flexram_memories(output)?;
+        writeln!(output, "}}")?;
+        Ok(())
     }
-
-    if dtcm_ecc {
-        ecc_ram_config |= crate::ECC_DTCM_ACTIVE;
-    }
-
-    if ocram_ecc {
-        ecc_ram_config |= crate::ECC_OCRAM_ACTIVE;
-    }
-
-    writeln!(output, "__ecc_ram_config = {ecc_ram_config:#010X};")?;
-    Ok(())
-}
-
-/// Generate a linker script MEMORY command that includes a FLASH block.
-fn write_flash_memory_map(
-    output: &mut dyn Write,
-    family: Family,
-    flash_opts: &FlashOpts,
-    flexram_layout: &FlexRamLayout,
-    flexram_ecc: FlexRamEcc,
-    mecc64: Mecc64,
-    ocram_bounds: &MemoryBounds,
-) -> io::Result<()> {
-    writeln!(
-        output,
-        "/* Memory map for '{:?}' with custom flash length {}. */",
-        family, flash_opts.size
-    )?;
-    writeln!(output, "MEMORY {{")?;
-    writeln!(
-        output,
-        "FLASH (RX) : ORIGIN = {:#X}, LENGTH = {:#X}",
-        flash_opts.flash_origin(family).expect("Already checked"),
-        flash_opts.size
-    )?;
-    write_flexram_memories(
-        output,
-        family,
-        flexram_layout,
-        flexram_ecc,
-        mecc64,
-        ocram_bounds,
-    )?;
-    writeln!(output, "}}")?;
-    writeln!(output, "__fcb_offset = {:#X};", family.fcb_offset())?;
-    Ok(())
-}
-
-/// Generate a linker script MEMORY command that supports RAM execution.
-///
-/// It's like [`write_flash_memory_map`], but it doesn't include the flash
-/// important tidbits.
-fn write_ram_memory_map(
-    output: &mut dyn Write,
-    family: Family,
-    flexram_layout: &FlexRamLayout,
-    flexram_ecc: FlexRamEcc,
-    mecc64: Mecc64,
-    ocram_bounds: &MemoryBounds,
-) -> io::Result<()> {
-    writeln!(
-        output,
-        "/* Memory map for '{family:?}' that executes from RAM. */",
-    )?;
-    writeln!(output, "MEMORY {{")?;
-    write_flexram_memories(
-        output,
-        family,
-        flexram_layout,
-        flexram_ecc,
-        mecc64,
-        ocram_bounds,
-    )?;
-    writeln!(output, "}}")?;
-    Ok(())
 }
 
 /// A collection of `BYTE(...)`s written into a linker script.
