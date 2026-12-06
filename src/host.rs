@@ -860,6 +860,11 @@ impl RuntimeBuilder {
         writeln!(writer, "__stack_size = {:#010X};", self.stack_size.read()?)?;
         writeln!(writer, "__heap_size = {:#010X};", self.heap_size.read()?)?;
 
+        let itcm = self.family.itcm_region(self.flexram_layout.itcm_banks());
+        writeln!(writer, "__sitcm_reserve = 0;")?;
+        let eitcm_reserve = if itcm.start() == 32 { 32 } else { 0 };
+        writeln!(writer, "__eitcm_reserve = {eitcm_reserve};")?;
+
         if self.flash_opts.is_some() {
             // Runtime will see different VMA and LMA, and copy the sections.
             region_alias(writer, "LOAD_VTABLE", Memory::Flash)?;
@@ -1512,8 +1517,8 @@ impl Family {
     }
 
     /// Returns the ITCM memory region.
-    const fn itcm_region(self, itcm_banks: usize) -> MemoryRegion {
-        let mut itcm_size = self.tcm_size(itcm_banks);
+    fn itcm_region(self, itcm_banks: usize) -> MemoryRegion {
+        let itcm_size = self.tcm_size(itcm_banks);
         let itcm_start = match self {
             Family::Imxrt1010
             | Family::Imxrt1015
@@ -1523,18 +1528,18 @@ impl Family {
             | Family::Imxrt1060
             | Family::Imxrt1064
             | Family::Imxrt1160
-            | Family::Imxrt1170 => {
-                // Establish a reservation for null pointers.
-                // Note that this reservation is the minimum
-                // size of an MPU region.
-                itcm_size = itcm_size.saturating_sub(32);
-                32
-            }
+            | Family::Imxrt1170 => 0x0000_0000,
             Family::Imxrt1180 => 0x10000000 - itcm_size,
         };
 
+        let mut address = itcm_start..itcm_start + itcm_size;
+        // Establish a 32 byte region for NULL pointers,
+        // sized for the smallest MPU region. We only
+        // need this if we hit address zero.
+        address.start = address.start.max(32);
+
         MemoryRegion {
-            address: itcm_start..itcm_start + itcm_size,
+            address,
             read: true,
             write: true,
             exec: true,
