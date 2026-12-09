@@ -700,17 +700,7 @@ fn teensy4_bootrom_reservation() {
     let elf = Elf::parse(&contents).expect("Could not parse ELF");
 
     let binary = ImxrtBinary::new(&elf, &contents);
-    let bootrom_reservation = binary.symbol("BOOTROM_RESERVATION").unwrap();
-    assert_eq!(bootrom_reservation.st_value, 0x2020_0000);
-    assert_eq!(bootrom_reservation.st_size, 48 * 1024);
-
-    baseline_teensy4(
-        &binary,
-        0,
-        bootrom_reservation.st_value + bootrom_reservation.st_size,
-        8 * 1024,
-        1024,
-    );
+    baseline_teensy4(&binary, 0, 0x2020_0000 + 48 * 1024, 8 * 1024, 1024);
 }
 
 #[test]

@@ -181,20 +181,8 @@
 //! ## Reserving OCRAM for NXP's boot ROM
 //!
 //! If you're using NXP's boot ROM, you may need to reserve a region at the start of
-//! OCRAM for API calls. You can achieve that by placing a buffer into `.bootrom_reservation`.
-//! You're responsible for sizing this buffer depending chip's ROM.
-//!
-//! Here's an example of how to reserve the first 48KiB of OCRAM for the boot ROM.
-//! The example assumes the boot ROM requires at most 48KiB.
-//!
-//! ```
-//! # use core::mem::MaybeUninit;
-//! #[unsafe(link_section = ".bootrom_reservation")]
-//! static ROM_RESERVATION: MaybeUninit<[u8; 48 * 1024]> = MaybeUninit::uninit();
-//! ```
-//!
-//! Without this reservation, this program is allowed to use the lower addresses of
-//! OCRAM without concern for the boot ROM.
+//! OCRAM for API calls. The `RuntimeBuilder` lets you bound the OCRAM region. See
+//! [`RuntimeBuilder::ocram_bound`] for more info and examples.
 
 #![cfg_attr(all(target_arch = "arm", target_os = "none"), no_std)]
 
