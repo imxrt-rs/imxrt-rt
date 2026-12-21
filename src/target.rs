@@ -152,7 +152,7 @@ __pre_init:
     cmp r2, #0
     beq 1000f
 
-    zero_section64          0x00                                , 0x20
+    zero_section64          __sitcm_reserve                     , __eitcm_reserve
     zero_section64          __estack                            , __sstack
     zero_section64          __svector_table_pad                 , __evector_table_pad
     maybe_zero_section64    __svector_table , __sivector_table  , __evector_table
